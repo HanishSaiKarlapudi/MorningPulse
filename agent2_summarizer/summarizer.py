@@ -1,6 +1,9 @@
 """
 Agent 2 · Step 1 — Gemini-powered summarization.
-Groups classified items by category and produces executive intelligence briefs.
+Handles all 3 categories:
+  - COMPETITOR_UPDATE → LinkedIn posts
+  - USER_PAIN_POINT   → Reddit posts
+  - TECH_TREND        → Reddit posts
 """
 
 import json
@@ -8,66 +11,131 @@ import logging
 
 import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from shared.gemini_client import generate
+from shared.gemini_client import generate, generate_json
 
 logger = logging.getLogger("morningpulse.summarizer")
 
-CATEGORY_PROMPT = """You are a senior market analyst for Campus Cortex AI, an EdTech company. \
-Below are {n} real posts from Reddit communities of teachers and EdTech professionals. \
-Your job is to synthesize them into an executive intelligence brief. \
-Return ONLY valid JSON with this exact shape: \
-{{ "summary": "3-sentence executive summary — be specific, name products or complaints if mentioned", \
-"key_insight": "One bold actionable insight starting with Key Insight:", \
-"pain_points_list": ["specific pain point 1", "specific pain point 2", ...], \
-"sources": ["url1", "url2", "url3"] }}. \
-Posts:\n{formatted_posts}"""
+# ── Prompts: send ONLY post bodies to Gemini — lean and fast ──
 
-HEADLINE_PROMPT = """Given these three intelligence summaries for an EdTech CEO — \
-Competitor Updates: {competitor_updates}, \
-User Pain Points: {user_pain_points}, \
-Tech Trends: {tech_trends} — \
-write a single punchy email subject line (max 12 words) that would make the CEO \
-immediately want to open it. Make it specific and urgent, like a Quora digest. \
+COMPETITOR_PROMPT = """You are a market analyst for Campus Cortex AI, an Indian EdTech startup.
+Below are {n} LinkedIn posts from competitor companies.
+Summarize the key competitor activity into an executive brief.
+Return ONLY valid JSON:
+{{ "summary": "3-sentence summary -- name companies, products, launches mentioned",
+"key_insight": "One actionable insight for the CEO, starting with 'Key Insight:'",
+"pain_points_list": ["notable competitive move 1", "notable move 2"],
+"sources": ["url1", "url2"] }}
+
+Posts:
+{posts}"""
+
+PAINPOINT_PROMPT = """You are a market analyst for Campus Cortex AI, an Indian EdTech startup.
+Below are {n} posts from educators and school staff expressing frustrations or unmet needs.
+Identify the key pain points that represent market opportunities.
+Return ONLY valid JSON:
+{{ "summary": "3-sentence summary of the biggest educator frustrations",
+"key_insight": "One actionable product opportunity, starting with 'Key Insight:'",
+"pain_points_list": ["specific pain point 1", "specific pain point 2"],
+"sources": ["url1", "url2"] }}
+
+Posts:
+{posts}"""
+
+TECHTREND_PROMPT = """You are a market analyst for Campus Cortex AI, an Indian EdTech startup.
+Below are {n} posts discussing emerging technology in education.
+Identify the key tech trends and their implications.
+Return ONLY valid JSON:
+{{ "summary": "3-sentence summary of the most important tech trends in EdTech",
+"key_insight": "One forward-looking insight, starting with 'Key Insight:'",
+"pain_points_list": ["emerging trend 1", "emerging trend 2"],
+"sources": ["url1", "url2"] }}
+
+Posts:
+{posts}"""
+
+HEADLINE_PROMPT = """You are writing an email subject for an EdTech CEO.
+Based on this intelligence: {summary}
+Write ONE punchy subject line (max 12 words). Be specific and urgent.
 Reply with only the subject line, no quotes."""
 
-CATEGORY_MAP = {
-    "COMPETITOR_UPDATE": "competitor_updates",
-    "USER_PAIN_POINT": "user_pain_points",
-    "TECH_TREND": "tech_trends",
+CATEGORY_CONFIG = {
+    "COMPETITOR_UPDATE": {
+        "json_key": "competitor_updates",
+        "label": "Competitor Updates",
+        "prompt": COMPETITOR_PROMPT,
+    },
+    "USER_PAIN_POINT": {
+        "json_key": "user_pain_points",
+        "label": "User Pain Points",
+        "prompt": PAINPOINT_PROMPT,
+    },
+    "TECH_TREND": {
+        "json_key": "tech_trends",
+        "label": "Tech Trends",
+        "prompt": TECHTREND_PROMPT,
+    },
 }
 
-CATEGORY_LABELS = {
-    "COMPETITOR_UPDATE": "Competitor Updates",
-    "USER_PAIN_POINT": "User Pain Points",
-    "TECH_TREND": "Tech Trends",
-}
 
-
-def _format_posts(items: list[dict]) -> str:
-    """Format a list of posts into a numbered string for the prompt."""
-    lines = []
+def _extract_bodies(items: list[dict]) -> str:
+    """Extract just the body text from posts — minimal tokens for Gemini."""
+    parts = []
     for i, item in enumerate(items, 1):
-        body_preview = (item.get("body") or "")[:300]
-        lines.append(f"{i}. [{item.get('source', 'LinkedIn')}] {item['title']}\n   {body_preview}\n   URL: {item['url']}")
-    return "\n\n".join(lines)
+        body = (item.get("body") or "")[:400]
+        source = item.get("source", "Unknown")
+        parts.append(f"{i}. [{source}] {body}")
+    return "\n\n".join(parts)
 
 
 def _parse_json_response(text: str) -> dict:
-    """Extract JSON from a Gemini response, handling markdown code fences."""
-    # Strip markdown code fences if present
+    """Extract JSON from a Gemini response, handling various formatting issues."""
+    import re
+
     cleaned = text.strip()
+
+    # Strip markdown code fences
     if cleaned.startswith("```"):
-        # Remove first and last line (``` markers)
         lines = cleaned.split("\n")
-        cleaned = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:])
-    return json.loads(cleaned)
+        # Remove first line (```json) and last line (```)
+        end = -1 if lines[-1].strip().startswith("```") else len(lines)
+        cleaned = "\n".join(lines[1:end])
+
+    # Try direct parse first
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        pass
+
+    # Try to extract JSON object with regex
+    match = re.search(r'\{[\s\S]*\}', cleaned)
+    if match:
+        json_str = match.group(0)
+        # Fix common issues: trailing commas before closing brackets
+        json_str = re.sub(r',\s*([}\]])', r'\1', json_str)
+        try:
+            return json.loads(json_str)
+        except json.JSONDecodeError:
+            pass
+
+    # Last resort: build a minimal valid response from whatever we have
+    summary_match = re.search(r'"summary"\s*:\s*"([^"]*(?:(?<=\\)"[^"]*)*)"', cleaned)
+    insight_match = re.search(r'"key_insight"\s*:\s*"([^"]*(?:(?<=\\)"[^"]*)*)"', cleaned)
+    summary = summary_match.group(1) if summary_match else cleaned[:300]
+    insight = insight_match.group(1) if insight_match else "Key Insight: See full summary above."
+
+    return {
+        "summary": summary,
+        "key_insight": insight,
+        "pain_points_list": [],
+        "sources": [],
+    }
 
 
 def _empty_category_summary() -> dict:
     """Return placeholder summary when a category has zero items."""
     return {
         "summary": "No items found in this category for today.",
-        "key_insight": "Key Insight: No data available — monitor this space tomorrow.",
+        "key_insight": "Key Insight: No data available -- monitor this space tomorrow.",
         "pain_points_list": [],
         "sources": [],
         "count": 0,
@@ -75,7 +143,12 @@ def _empty_category_summary() -> dict:
 
 
 def summarize(classified_items: list[dict], date: str) -> dict:
-    """Produce a full daily summary from classified items.
+    """Produce a daily summary from classified items.
+
+    Processes all 3 categories through Gemini:
+      - COMPETITOR_UPDATE → LinkedIn competitor posts
+      - USER_PAIN_POINT   → Reddit educator frustrations
+      - TECH_TREND        → Reddit emerging tech discussions
 
     Args:
         classified_items: The classified posts list from Agent 1.
@@ -97,41 +170,51 @@ def summarize(classified_items: list[dict], date: str) -> dict:
 
     summaries: dict[str, dict] = {}
 
-    for cat_key, items in groups.items():
-        json_key = CATEGORY_MAP[cat_key]
-        label = CATEGORY_LABELS[cat_key]
+    # ── Summarize each category ──
+    for cat_key, cat_cfg in CATEGORY_CONFIG.items():
+        json_key = cat_cfg["json_key"]
+        label = cat_cfg["label"]
+        prompt_template = cat_cfg["prompt"]
+        items = groups[cat_key]
 
         if not items:
-            logger.info("No items for %s — using empty placeholder", label)
+            logger.info("No items for %s", label)
             summaries[json_key] = _empty_category_summary()
             continue
 
         logger.info("Summarizing %d items for %s", len(items), label)
-        formatted = _format_posts(items)
-        prompt = CATEGORY_PROMPT.format(n=len(items), formatted_posts=formatted)
+        bodies = _extract_bodies(items)
+        source_urls = [item.get("url", "") for item in items[:5]]
+        prompt = prompt_template.format(n=len(items), posts=bodies)
 
         try:
-            response = generate(prompt, temperature=0.4)
+            response = generate_json(prompt, temperature=0.4)
             parsed = _parse_json_response(response)
             parsed["count"] = len(items)
+            if not parsed.get("sources"):
+                parsed["sources"] = source_urls
             summaries[json_key] = parsed
-        except (json.JSONDecodeError, Exception) as e:
-            logger.error("Failed to parse summary for %s: %s", label, e)
+        except Exception as e:
+            logger.error("%s summary failed: %s", label, e)
             summaries[json_key] = _empty_category_summary()
 
-    # Generate headline
-    headline = "Your Morning Pulse — Market Intelligence Update"
-    try:
-        headline_prompt = HEADLINE_PROMPT.format(
-            competitor_updates=summaries.get("competitor_updates", {}).get("summary", "N/A"),
-            user_pain_points=summaries.get("user_pain_points", {}).get("summary", "N/A"),
-            tech_trends=summaries.get("tech_trends", {}).get("summary", "N/A"),
-        )
-        headline = generate(headline_prompt, temperature=0.7)
-        # Clean up any quotes
-        headline = headline.strip('"\'')
-    except Exception as e:
-        logger.warning("Headline generation failed: %s — using default", e)
+    # ── Generate headline ──
+    headline = "Your Morning Pulse -- Market Intelligence Update"
+    # Build context from all available summaries
+    headline_parts = []
+    for key in ["competitor_updates", "user_pain_points", "tech_trends"]:
+        s = summaries.get(key, {}).get("summary", "")
+        if s and "No items found" not in s:
+            headline_parts.append(s)
+
+    if headline_parts:
+        try:
+            combined = " | ".join(headline_parts)[:500]
+            headline_prompt = HEADLINE_PROMPT.format(summary=combined)
+            headline = generate(headline_prompt, temperature=0.7)
+            headline = headline.strip('"\'').strip()
+        except Exception as e:
+            logger.warning("Headline generation failed: %s -- using default", e)
 
     daily_summary = {
         "date": date,
@@ -139,5 +222,5 @@ def summarize(classified_items: list[dict], date: str) -> dict:
         **summaries,
     }
 
-    logger.info("Summary complete — headline: %s", headline)
+    logger.info("Summary complete -- headline: %s", headline)
     return daily_summary

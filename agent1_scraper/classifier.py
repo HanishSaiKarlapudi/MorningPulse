@@ -2,45 +2,79 @@
 Agent 1 · Step 3 — Gemini classification.
 Classifies each post into COMPETITOR_UPDATE, USER_PAIN_POINT, or TECH_TREND.
 Posts from competitor company pages are auto-labeled COMPETITOR_UPDATE (confidence 1.0).
+Non-competitor posts are batch-classified in a single Gemini call to save quota.
 """
 
 import re
+import json
 import time
 import logging
 
 import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import config
-from shared.gemini_client import generate
+from shared.gemini_client import generate_json
 
 logger = logging.getLogger("morningpulse.classifier")
 
-CLASSIFY_PROMPT = """You are a market intelligence classifier for Campus Cortex AI, an Indian EdTech startup. \
-Classify the following LinkedIn post into exactly one category: COMPETITOR_UPDATE, USER_PAIN_POINT, or TECH_TREND. \
-COMPETITOR_UPDATE = any mention of EdTech products, companies, or feature launches \
-(especially: Class ON App, MyLeading Campus, Entrar, SpeakMonk.ai, EaseLearn AI). \
-USER_PAIN_POINT = educators or institutions expressing frustration, unmet needs, or workflow problems. \
-TECH_TREND = emerging technology being discussed in education contexts. \
-Reply with ONLY: LABEL|confidence. \
-Post: {title} — {body_snippet}"""
+BATCH_CLASSIFY_PROMPT = """You are a market intelligence classifier for Campus Cortex AI, an Indian EdTech startup.
+Classify each of the following {n} posts into exactly one category:
+
+COMPETITOR_UPDATE = mentions of EdTech products, companies, feature launches, or competitive moves.
+USER_PAIN_POINT = educators expressing frustration, burnout, unmet needs, workflow problems, or administrative burden. Focus is on PEOPLE struggling.
+TECH_TREND = discussions about emerging technology in education: AI tools, LMS platforms, screen time debates, coding/STEM programs, digital assessments, classroom tech adoption/rejection, AI policy. Focus is on TECHNOLOGY and its impact.
+
+Return a JSON array of objects, one per post, with "id" (the post number) and "category" and "confidence" (0.0-1.0).
+Example: [{{"id": 1, "category": "USER_PAIN_POINT", "confidence": 0.9}}, {{"id": 2, "category": "TECH_TREND", "confidence": 0.85}}]
+
+Posts:
+{posts}"""
 
 VALID_CATEGORIES = {"COMPETITOR_UPDATE", "USER_PAIN_POINT", "TECH_TREND"}
 
 
-def _parse_response(text: str) -> tuple[str | None, float | None]:
-    """Parse 'CATEGORY|0.xx' from Gemini's response."""
-    match = re.search(r"(COMPETITOR_UPDATE|USER_PAIN_POINT|TECH_TREND)\|(\d+\.?\d*)", text)
+def _format_posts_for_batch(posts: list[dict]) -> str:
+    """Format posts for batch classification prompt."""
+    lines = []
+    for i, post in enumerate(posts, 1):
+        body_snippet = (post.get("body") or "")[:200]
+        source = post.get("source", "Unknown")
+        lines.append(f"{i}. [{source}] {post['title'][:80]} -- {body_snippet}")
+    return "\n\n".join(lines)
+
+
+def _parse_batch_response(text: str) -> list[dict]:
+    """Parse batch classification response from Gemini."""
+    cleaned = text.strip()
+    # Strip code fences
+    if cleaned.startswith("```"):
+        lines = cleaned.split("\n")
+        end = -1 if lines[-1].strip().startswith("```") else len(lines)
+        cleaned = "\n".join(lines[1:end])
+
+    try:
+        results = json.loads(cleaned)
+        if isinstance(results, list):
+            return results
+    except json.JSONDecodeError:
+        pass
+
+    # Try regex extraction
+    match = re.search(r'\[[\s\S]*\]', cleaned)
     if match:
-        return match.group(1), float(match.group(2))
-    return None, None
+        try:
+            return json.loads(match.group(0))
+        except json.JSONDecodeError:
+            pass
+
+    return []
 
 
 def classify_posts(posts: list[dict]) -> list[dict]:
-    """Classify each post using Gemini 1.5 Flash.
+    """Classify each post using Gemini.
 
     Competitor company posts are auto-labeled COMPETITOR_UPDATE with confidence 1.0
-    (no Gemini call needed). Only hashtag/keyword feed posts go through Gemini.
-    Drops items with confidence < CONFIDENCE_THRESHOLD.
+    (no Gemini call needed). Non-competitor posts are batch-classified in one call.
 
     Args:
         posts: Scored post dicts from the filter step.
@@ -50,12 +84,11 @@ def classify_posts(posts: list[dict]) -> list[dict]:
         'is_competitor_post' fields.
     """
     classified: list[dict] = []
-    gemini_call_count = 0
+    non_competitor_posts: list[dict] = []
 
-    for i, post in enumerate(posts):
+    for post in posts:
         is_competitor = post.get("is_competitor_post", False)
 
-        # ── Auto-classify competitor posts ──
         if is_competitor:
             classified.append({
                 **post,
@@ -63,45 +96,62 @@ def classify_posts(posts: list[dict]) -> list[dict]:
                 "confidence": 1.0,
                 "is_competitor_post": True,
             })
-            logger.debug("Auto-classified competitor post: %s", post["title"][:60])
-            continue
+        else:
+            non_competitor_posts.append(post)
 
-        # ── Gemini classification for non-competitor posts ──
-        body_snippet = post.get("body", "")[:300]
-        prompt = CLASSIFY_PROMPT.format(
-            title=post["title"],
-            body_snippet=body_snippet,
-        )
+    auto_count = len(classified)
+    logger.info("Auto-classified %d competitor posts", auto_count)
+
+    if non_competitor_posts:
+        # Batch classify — limit to top 50 by score to save tokens
+        batch = non_competitor_posts[:50]
+        logger.info("Batch classifying %d non-competitor posts via Gemini", len(batch))
+
+        formatted = _format_posts_for_batch(batch)
+        prompt = BATCH_CLASSIFY_PROMPT.format(n=len(batch), posts=formatted)
 
         try:
-            response = generate(prompt, temperature=0.1)
-            category, confidence = _parse_response(response)
+            response = generate_json(prompt, temperature=0.2)
+            results = _parse_batch_response(response)
 
-            if category is None or confidence is None:
-                logger.warning("Could not parse Gemini response for post %d: %s", i, response)
-                continue
+            # Map results back to posts
+            for result in results:
+                idx = result.get("id", 0) - 1  # 1-indexed to 0-indexed
+                if 0 <= idx < len(batch):
+                    category = result.get("category", "")
+                    confidence = float(result.get("confidence", 0))
 
-            if confidence < config.CONFIDENCE_THRESHOLD:
-                logger.debug("Low confidence (%.2f) — skipping: %s", confidence, post["title"][:60])
-                continue
+                    if category not in VALID_CATEGORIES:
+                        continue
+                    if confidence < config.CONFIDENCE_THRESHOLD:
+                        continue
 
-            classified.append({
-                **post,
-                "category": category,
-                "confidence": confidence,
-                "is_competitor_post": False,
-            })
-            gemini_call_count += 1
+                    classified.append({
+                        **batch[idx],
+                        "category": category,
+                        "confidence": confidence,
+                        "is_competitor_post": False,
+                    })
+
+            gemini_count = len(classified) - auto_count
+            logger.info("Batch classified %d posts from Gemini (%d passed confidence threshold)",
+                       len(results), gemini_count)
+
         except Exception as e:
-            logger.warning("Classification failed for post %d: %s", i, e)
+            logger.error("Batch classification failed: %s", e)
+            # Fallback: classify all as pain points (most Reddit posts are)
+            for post in batch[:20]:
+                classified.append({
+                    **post,
+                    "category": "USER_PAIN_POINT",
+                    "confidence": 0.7,
+                    "is_competitor_post": False,
+                })
+            logger.warning("Used fallback classification for %d posts", min(20, len(batch)))
 
-        # Rate-limit to stay within Gemini free tier (15 RPM)
-        if gemini_call_count > 0 and gemini_call_count % 14 == 0:
-            logger.info("Rate-limit pause after %d Gemini calls…", gemini_call_count)
-            time.sleep(62)
-
-    auto_count = sum(1 for c in classified if c.get("is_competitor_post"))
-    gemini_count = len(classified) - auto_count
-    logger.info("Classified %d posts: %d auto (competitor), %d via Gemini (confidence ≥ %.2f)",
-                len(classified), auto_count, gemini_count, config.CONFIDENCE_THRESHOLD)
+    total_comp = sum(1 for c in classified if c.get("category") == "COMPETITOR_UPDATE")
+    total_pain = sum(1 for c in classified if c.get("category") == "USER_PAIN_POINT")
+    total_tech = sum(1 for c in classified if c.get("category") == "TECH_TREND")
+    logger.info("Final: %d classified — %d competitor, %d pain points, %d tech trends",
+                len(classified), total_comp, total_pain, total_tech)
     return classified

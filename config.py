@@ -14,10 +14,10 @@ TODAY = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 # ── LinkedIn ──
 LINKEDIN_COMPETITORS = {
-    "Class ON App": "class-on-app",
+    "Class ON App": "classonapp",
     "MyLeading Campus": "myleading-campus",
     "Entrar": "entrar",
-    "SpeakMonk.ai": "speakmonk-ai",
+    "SpeakMonk": "speakmonk",
     "EaseLearn AI": "easelearn-ai",
 }
 
@@ -39,7 +39,15 @@ LINKEDIN_HEADERS = {
 
 # ── Gemini ──
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-GEMINI_MODEL = "gemini-2.0-flash-lite"
+GEMINI_MODEL = "gemini-2.5-flash-lite"
+
+# ── Reddit ──
+REDDIT_SUBREDDITS = ["Teachers", "edtech", "K12"]
+REDDIT_QUERIES = [
+    "EdTech", "school management", "teacher tools", "LMS",
+    "gradebook", "classroom AI", "grading", "student data",
+]
+REDDIT_HEADERS = {"User-Agent": "MorningPulse-bot/1.0"}
 
 # ── Cloudflare R2 ──
 R2_ACCOUNT_ID = os.getenv("R2_ACCOUNT_ID", "")
@@ -59,4 +67,4 @@ DASHBOARD_URL = os.getenv("DASHBOARD_URL", "http://localhost:5173")
 # ── Scoring thresholds ──
 RELEVANCE_THRESHOLD = 0.15          # Low bar — just filter out zero-engagement stale posts
 CONFIDENCE_THRESHOLD = 0.65         # Gemini classification confidence floor
-SCRAPE_WINDOW_HOURS = 48            # Look-back window for posts
+SCRAPE_WINDOW_HOURS = 168           # 7-day look-back (Reddit posts span weeks)

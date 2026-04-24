@@ -23,7 +23,7 @@ def _get_client() -> genai.Client:
 
 
 def generate(prompt: str, temperature: float = 0.3) -> str:
-    """Send a prompt to Gemini 1.5 Flash and return the text response.
+    """Send a prompt to Gemini and return the text response.
 
     Args:
         prompt: The full prompt string.
@@ -42,5 +42,30 @@ def generate(prompt: str, temperature: float = 0.3) -> str:
         ),
     )
     text = response.text.strip()
-    logger.debug("Gemini response (%d chars): %s…", len(text), text[:120])
+    logger.debug("Gemini response (%d chars): %s...", len(text), text[:120])
+    return text
+
+
+def generate_json(prompt: str, temperature: float = 0.3) -> str:
+    """Send a prompt to Gemini with JSON output mode forced.
+
+    Args:
+        prompt: The full prompt string.
+        temperature: Sampling temperature.
+
+    Returns:
+        The model's text response (should be valid JSON).
+    """
+    client = _get_client()
+    response = client.models.generate_content(
+        model=config.GEMINI_MODEL,
+        contents=prompt,
+        config=genai.types.GenerateContentConfig(
+            temperature=temperature,
+            max_output_tokens=2048,
+            response_mime_type="application/json",
+        ),
+    )
+    text = response.text.strip()
+    logger.debug("Gemini JSON response (%d chars): %s...", len(text), text[:120])
     return text

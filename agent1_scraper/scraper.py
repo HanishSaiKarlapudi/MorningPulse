@@ -58,14 +58,6 @@ def _generate_url(text: str, source: str) -> str:
 
 
 def _scrape_with_playwright(urls: list[dict]) -> list[dict]:
-    """Use Playwright headless Chromium with saved cookies to scrape LinkedIn.
-
-    Args:
-        urls: List of dicts with 'url', 'source', 'is_competitor' keys.
-
-    Returns:
-        List of raw post dicts.
-    """
     from playwright.sync_api import sync_playwright
     from bs4 import BeautifulSoup
 
@@ -155,17 +147,36 @@ def _scrape_with_playwright(urls: list[dict]) -> list[dict]:
                         except ValueError:
                             pass
 
-                    # Extract post URL
-                    link_el = (
-                        el.select_one("a[href*='/feed/update/']") or
-                        el.select_one("a[href*='/posts/']") or
-                        el.select_one("a.app-aware-link[href*='linkedin.com']")
-                    )
-                    post_url = link_el["href"] if link_el and link_el.get("href") else ""
-                    if post_url and not post_url.startswith("http"):
-                        post_url = f"https://www.linkedin.com{post_url}"
+                    # Extract post URL — try multiple approaches
+                    post_url = ""
+
+                    # 1. Try data-urn on the element or parent
+                    urn = el.get("data-urn") or ""
+                    if not urn:
+                        parent = el.find_parent(attrs={"data-urn": True})
+                        if parent:
+                            urn = parent.get("data-urn", "")
+                    if urn and "activity:" in urn:
+                        activity_id = urn.split("activity:")[-1].split(")")[0]
+                        post_url = f"https://www.linkedin.com/feed/update/urn:li:activity:{activity_id}/"
+
+                    # 2. Try anchor tags with feed/update or posts links
                     if not post_url:
-                        post_url = _generate_url(text, source)
+                        link_el = (
+                            el.select_one("a[href*='/feed/update/']") or
+                            el.select_one("a[href*='/posts/']") or
+                            el.select_one("a.app-aware-link[href*='linkedin.com']")
+                        )
+                        if link_el and link_el.get("href"):
+                            href = link_el["href"]
+                            if href.startswith("http"):
+                                post_url = href.split("?")[0]  # Strip tracking params
+                            elif href.startswith("/"):
+                                post_url = f"https://www.linkedin.com{href}".split("?")[0]
+
+                    # 3. Fallback: company page URL + hash (still better than completely fake)
+                    if not post_url:
+                        post_url = f"{url}#post-{hashlib.md5(text[:100].encode()).hexdigest()[:8]}"
 
                     posts.append({
                         "title": text[:120] + ("…" if len(text) > 120 else ""),
