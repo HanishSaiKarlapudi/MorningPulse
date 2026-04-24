@@ -1,0 +1,27 @@
+# MorningPulse - Campus Cortex AI Market Intelligence Engine
+# Core
+python-dotenv==1.1.0
+
+# Agent 1 - LinkedIn Scraper
+beautifulsoup4==4.13.4
+playwright==1.52.0
+lxml==5.4.0
+
+# LLM - Google Gemini
+google-genai==1.14.0
+
+# Storage - Cloudflare R2 (S3-compatible)
+boto3==1.38.7
+
+# Agent 2 - Scheduler
+APScheduler==3.11.0
+
+# Agent 3 - Email
+resend==2.7.0
+
+# Agent 4 - Dashboard Backend
+fastapi==0.115.12
+uvicorn[standard]==0.34.2
+
+# Utilities
+httpx==0.28.1
